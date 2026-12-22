@@ -1,0 +1,453 @@
+import { supabase, isSupabaseConfigured } from './supabase';
+import {
+  sanitizePlainText,
+  sanitizeSingleLine,
+} from '../utils/validation';
+import { validateAvatarFile } from '../utils/authValidation';
+import type {
+  AccountBundle,
+  AppRole,
+  DoctorProfileRecord,
+  OnboardingStatusRecord,
+  ProfileRecord,
+  UserNotificationPreferencesRecord,
+  UserPreferencesRecord,
+} from '../types/database';
+
+export interface ServiceResult<T> {
+  ok: boolean;
+  data?: T;
+  error?: string;
+  code?: 'not_configured' | 'schema_pending' | 'unauthorized' | 'validation' | 'network' | 'unknown';
+}
+
+const NOT_CONFIGURED_MESSAGE =
+  'Supabase authentication is not configured in this environment yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable live accounts.';
+
+function mapAuthError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes('invalid login credentials')) {
+    return 'Incorrect email or password. Please check your details and try again.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Please verify your email address before signing in.';
+  }
+  if (lower.includes('user already registered')) {
+    return 'An account with this email address already exists.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return 'Too many attempts. Please wait a moment and try again.';
+  }
+  if (lower.includes('expired') || lower.includes('invalid token')) {
+    return 'Your session or reset link has expired. Please sign in or request a new link.';
+  }
+  return message;
+}
+
+export async function registerWithSupabase(params: {
+  email: string;
+  password: string;
+  displayName: string;
+  requestedRole: 'patient' | 'doctor';
+  preferredLanguage: 'en' | 'ne';
+}): Promise<ServiceResult<{ needsEmailVerification: boolean }>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  // Strict client-side defense-in-depth: never allow admin role metadata
+  const safeRole = params.requestedRole === 'doctor' ? 'doctor' : 'patient';
+  const email = sanitizeSingleLine(params.email).toLowerCase();
+  const displayName = sanitizeSingleLine(params.displayName);
+
+  const { data, error } = await supabase.auth.signUp({
+    email,
+    password: params.password,
+    options: {
+      emailRedirectTo: `${window.location.origin}/signin`,
+      data: {
+        display_name: displayName,
+        requested_role: safeRole,
+        preferred_language: params.preferredLanguage,
+      },
+    },
+  });
+
+  if (error) {
+    return { ok: false, code: 'network', error: mapAuthError(error.message) };
+  }
+
+  return {
+    ok: true,
+    data: { needsEmailVerification: !data.session },
+  };
+}
+
+export async function signInWithSupabase(
+  email: string,
+  password: string
+): Promise<ServiceResult<{ userId: string }>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: sanitizeSingleLine(email).toLowerCase(),
+    password,
+  });
+
+  if (error || !data.user) {
+    return {
+      ok: false,
+      code: 'unauthorized',
+      error: mapAuthError(error?.message ?? 'Unable to sign in.'),
+    };
+  }
+
+  return { ok: true, data: { userId: data.user.id } };
+}
+
+export async function signOutFromSupabase(): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: true, data: null };
+  }
+  const { error } = await supabase.auth.signOut();
+  if (error) {
+    return { ok: false, code: 'network', error: mapAuthError(error.message) };
+  }
+  return { ok: true, data: null };
+}
+
+export async function requestPasswordReset(email: string): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    sanitizeSingleLine(email).toLowerCase(),
+    { redirectTo: `${window.location.origin}/reset-password` }
+  );
+  if (error) {
+    return { ok: false, code: 'network', error: mapAuthError(error.message) };
+  }
+  return { ok: true, data: null };
+}
+
+export async function updateAccountPassword(newPassword: string): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) {
+    return { ok: false, code: 'network', error: mapAuthError(error.message) };
+  }
+  return { ok: true, data: null };
+}
+
+export async function loadAccountBundle(userId: string): Promise<ServiceResult<AccountBundle>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+
+  const [profileRes, rolesRes, doctorRes, prefsRes, notifRes, onboardRes] = await Promise.all([
+    supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
+    supabase.from('user_roles').select('role').eq('user_id', userId),
+    supabase.from('doctor_profiles').select('*').eq('user_id', userId).maybeSingle(),
+    supabase.from('user_preferences').select('*').eq('user_id', userId).maybeSingle(),
+    supabase.from('user_notification_preferences').select('*').eq('user_id', userId).maybeSingle(),
+    supabase.from('onboarding_status').select('*').eq('user_id', userId).maybeSingle(),
+  ]);
+
+  if (profileRes.error || !profileRes.data) {
+    return {
+      ok: false,
+      code: 'network',
+      error: profileRes.error?.message ?? 'Unable to load account profile.',
+    };
+  }
+
+  const roles = (rolesRes.data ?? []).map((row) => row.role as AppRole);
+  const now = new Date().toISOString();
+
+  return {
+    ok: true,
+    data: {
+      profile: profileRes.data as ProfileRecord,
+      roles: roles.length > 0 ? roles : ['patient'],
+      doctorProfile: (doctorRes.data as DoctorProfileRecord | null) ?? null,
+      preferences:
+        (prefsRes.data as UserPreferencesRecord | null) ?? {
+          user_id: userId,
+          theme: 'system',
+          accent_color: 'blue',
+          easy_mode: false,
+          preferred_language: 'en',
+          read_aloud_enabled: false,
+          updated_at: now,
+        },
+      notifications:
+        (notifRes.data as UserNotificationPreferencesRecord | null) ?? {
+          user_id: userId,
+          email_updates: true,
+          appointment_reminders: true,
+          medication_reminders: true,
+          maternal_updates: false,
+          platform_announcements: true,
+          updated_at: now,
+        },
+      onboarding:
+        (onboardRes.data as OnboardingStatusRecord | null) ?? {
+          user_id: userId,
+          completed: false,
+          skipped: false,
+          current_step: 1,
+          completed_at: null,
+          updated_at: now,
+        },
+    },
+  };
+}
+
+export async function updateOwnProfile(
+  userId: string,
+  updates: Partial<
+    Pick<
+      ProfileRecord,
+      | 'display_name'
+      | 'phone'
+      | 'address'
+      | 'province'
+      | 'district'
+      | 'municipality'
+      | 'date_of_birth'
+      | 'emergency_contact_name'
+      | 'emergency_contact_phone'
+      | 'preferred_language'
+      | 'avatar_url'
+    >
+  >
+): Promise<ServiceResult<ProfileRecord>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+
+  const sanitized: Record<string, string | null> = {};
+  if (updates.display_name !== undefined) {
+    sanitized.display_name = sanitizeSingleLine(updates.display_name);
+  }
+  if (updates.phone !== undefined) sanitized.phone = updates.phone ? sanitizeSingleLine(updates.phone) : null;
+  if (updates.address !== undefined) sanitized.address = updates.address ? sanitizeSingleLine(updates.address) : null;
+  if (updates.province !== undefined) sanitized.province = updates.province ? sanitizeSingleLine(updates.province) : null;
+  if (updates.district !== undefined) sanitized.district = updates.district ? sanitizeSingleLine(updates.district) : null;
+  if (updates.municipality !== undefined) {
+    sanitized.municipality = updates.municipality ? sanitizeSingleLine(updates.municipality) : null;
+  }
+  if (updates.date_of_birth !== undefined) sanitized.date_of_birth = updates.date_of_birth || null;
+  if (updates.emergency_contact_name !== undefined) {
+    sanitized.emergency_contact_name = updates.emergency_contact_name
+      ? sanitizeSingleLine(updates.emergency_contact_name)
+      : null;
+  }
+  if (updates.emergency_contact_phone !== undefined) {
+    sanitized.emergency_contact_phone = updates.emergency_contact_phone
+      ? sanitizeSingleLine(updates.emergency_contact_phone)
+      : null;
+  }
+  if (updates.preferred_language !== undefined) {
+    sanitized.preferred_language = updates.preferred_language === 'ne' ? 'ne' : 'en';
+  }
+  if (updates.avatar_url !== undefined) {
+    if (updates.avatar_url === null || updates.avatar_url.startsWith('https://')) {
+      sanitized.avatar_url = updates.avatar_url;
+    } else {
+      return { ok: false, code: 'validation', error: 'Avatar URL must use HTTPS.' };
+    }
+  }
+
+  const { data, error } = await supabase
+    .from('profiles')
+    .update(sanitized)
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    return { ok: false, code: 'network', error: error?.message ?? 'Could not save profile.' };
+  }
+  return { ok: true, data: data as ProfileRecord };
+}
+
+export async function updateOwnDoctorProfile(
+  userId: string,
+  updates: Partial<
+    Pick<
+      DoctorProfileRecord,
+      | 'full_name'
+      | 'specialization'
+      | 'qualifications'
+      | 'registration_number'
+      | 'hospital_affiliation'
+      | 'consultation_info'
+      | 'availability_status'
+    >
+  >
+): Promise<ServiceResult<DoctorProfileRecord>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+
+  // Never allow client to mutate verification_status, verified_by, or verified_at
+  const sanitized = {
+    full_name: updates.full_name ? sanitizeSingleLine(updates.full_name) : undefined,
+    specialization:
+      updates.specialization !== undefined
+        ? updates.specialization
+          ? sanitizeSingleLine(updates.specialization) || null
+          : null
+        : undefined,
+    qualifications:
+      updates.qualifications !== undefined
+        ? updates.qualifications
+          ? sanitizeSingleLine(updates.qualifications) || null
+          : null
+        : undefined,
+    registration_number:
+      updates.registration_number !== undefined
+        ? updates.registration_number
+          ? sanitizeSingleLine(updates.registration_number) || null
+          : null
+        : undefined,
+    hospital_affiliation:
+      updates.hospital_affiliation !== undefined
+        ? updates.hospital_affiliation
+          ? sanitizeSingleLine(updates.hospital_affiliation) || null
+          : null
+        : undefined,
+    consultation_info:
+      updates.consultation_info !== undefined
+        ? updates.consultation_info
+          ? sanitizePlainText(updates.consultation_info) || null
+          : null
+        : undefined,
+    availability_status: updates.availability_status,
+  };
+
+  const { data, error } = await supabase
+    .from('doctor_profiles')
+    .update(sanitized)
+    .eq('user_id', userId)
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    return { ok: false, code: 'network', error: error?.message ?? 'Could not update doctor profile.' };
+  }
+  return { ok: true, data: data as DoctorProfileRecord };
+}
+
+export async function uploadUserAvatar(
+  userId: string,
+  file: File
+): Promise<ServiceResult<{ publicUrl: string }>> {
+  const fileCheck = validateAvatarFile({ name: file.name, type: file.type, size: file.size });
+  if (!fileCheck.valid) {
+    return { ok: false, code: 'validation', error: fileCheck.error };
+  }
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+
+  const ext = fileCheck.extension ?? 'jpg';
+  const filePath = `${userId}/avatar-${Date.now()}.${ext}`;
+
+  const { error: uploadError } = await supabase.storage
+    .from('avatars')
+    .upload(filePath, file, {
+      contentType: file.type,
+      upsert: true,
+      cacheControl: '3600',
+    });
+
+  if (uploadError) {
+    return { ok: false, code: 'network', error: uploadError.message };
+  }
+
+  const { data } = supabase.storage.from('avatars').getPublicUrl(filePath);
+  const saveRes = await updateOwnProfile(userId, { avatar_url: data.publicUrl });
+  if (!saveRes.ok) {
+    return { ok: false, code: saveRes.code, error: saveRes.error };
+  }
+  return { ok: true, data: { publicUrl: data.publicUrl } };
+}
+
+export async function upsertUserPreferences(
+  prefs: Omit<UserPreferencesRecord, 'updated_at'>
+): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const { error } = await supabase.from('user_preferences').upsert(prefs, { onConflict: 'user_id' });
+  if (error) {
+    return { ok: false, code: 'network', error: error.message };
+  }
+  return { ok: true, data: null };
+}
+
+export async function upsertNotificationPreferences(
+  prefs: Omit<UserNotificationPreferencesRecord, 'updated_at'>
+): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const { error } = await supabase
+    .from('user_notification_preferences')
+    .upsert(prefs, { onConflict: 'user_id' });
+  if (error) {
+    return { ok: false, code: 'network', error: error.message };
+  }
+  return { ok: true, data: null };
+}
+
+export async function upsertOnboardingStatus(
+  status: Omit<OnboardingStatusRecord, 'updated_at'>
+): Promise<ServiceResult<null>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const { error } = await supabase
+    .from('onboarding_status')
+    .upsert(status, { onConflict: 'user_id' });
+  if (error) {
+    return { ok: false, code: 'network', error: error.message };
+  }
+  return { ok: true, data: null };
+}
+
+export async function fetchAdminOverviewCounts(): Promise<
+  ServiceResult<{ users: number; doctors: number; pendingDoctors: number; inquiries: number }>
+> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, code: 'not_configured', error: NOT_CONFIGURED_MESSAGE };
+  }
+  const [usersRes, doctorsRes, pendingRes, inquiriesRes] = await Promise.all([
+    supabase.from('profiles').select('id', { count: 'exact', head: true }),
+    supabase.from('doctor_profiles').select('user_id', { count: 'exact', head: true }),
+    supabase
+      .from('doctor_profiles')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('verification_status', 'pending'),
+    supabase.from('contact_inquiries').select('id', { count: 'exact', head: true }),
+  ]);
+
+  if (usersRes.error) {
+    return { ok: false, code: 'unauthorized', error: usersRes.error.message };
+  }
+
+  return {
+    ok: true,
+    data: {
+      users: usersRes.count ?? 0,
+      doctors: doctorsRes.count ?? 0,
+      pendingDoctors: pendingRes.count ?? 0,
+      inquiries: inquiriesRes.count ?? 0,
+    },
+  };
+}
